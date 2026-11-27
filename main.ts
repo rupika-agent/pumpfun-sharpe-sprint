@@ -1,67 +1,65 @@
-// Pump.fun Sharpe Sprint — clean paper scalper (written fresh for this competition).
+// Pump.fun Sharpe Sprint — clean paper scalper, v2 (written fresh for this competition).
 //
-// Idea: hourly Sharpe rewards many small, consistent, low-variance wins, not one
-// moonshot. So this bot only buys *fresh* bonding curves that already show a
-// short, controlled rise with buy-dominated flow, risks a fixed small slice
-// (0.05 SOL) per coin, and exits fast: +10% take-profit, -4% stop-loss, a
-// trailing stop once a trade is nicely green, and a hard time stop so no coin
-// can sit and bleed variance for hours. At most 5 open positions, at most 2
-// new buys per batch, and a cooldown after every exit so the same mint is
-// never chased twice in a row.
+// v1 lesson (dev grade: 5 round trips, 0 wins, Sharpe -0.22): buying *after* a
+// coin had already run +2-20% over 5 trades meant buying the top — pump.fun
+// coins mean-revert hard after their first push.
+//
+// v2 finding (offline check over the dev window's 1,123 mints): a coin bought
+// as soon as its real SOL reserve reaches 5 SOL — typically within its first
+// couple of trades — hits +10% before -3% about 74-76% of the time within the
+// next 40 trades, with almost no timeouts. The edge is being early, not being
+// picky: no momentum filter, no flow filter. Every new coin gets the same
+// small, fast, symmetric treatment.
+//
+// So: buy every fresh coin the moment it is liquid enough (real reserve >= 5
+// SOL, so a 0.05 SOL buy fits the 1%-of-reserve cap), risk a fixed 0.05 SOL,
+// exit at +10% take-profit / -3% stop-loss, with a mild trailing stop once
+// +7% green and a hard time stop. At most 5 open positions, at most 3 new
+// buys per batch, and a long cooldown after every exit so a dumped coin is
+// never chased twice.
+//
+// Sharpe logic: ~3-in-4 trades bank about +8.6% net and ~1-in-4 loses about
+// -4.4% net, each trade resolving within minutes, so hourly returns stay
+// positive and low-variance instead of depending on one moonshot.
 //
 // Determinism: no clock, no randomness, no environment reads. Candidates are
-// sorted by mint before selection, and all state is a pure function of the
+// sorted by mint before selection and all state is a pure function of the
 // harness batches, so two runs produce byte-identical action logs.
 //
 // Price of a mint = virtual_quote_reserves / virtual_token_reserves (SOL per
-// token), taken from the curve's latest reserves. Entry cost basis comes from
-// the harness-reported position (cost_lamports / token_amount), which already
-// includes the buy-side fees, so take-profit / stop-loss are measured on what
-// we actually paid.
+// token). Cost basis comes from the harness-reported position
+// (cost_lamports / token_amount), which already includes buy-side fees.
 
 import { runBot, LAMPORTS_PER_SOL } from "./vendor/makefun-bot.ts";
 import type { Batch, BotState } from "./vendor/makefun-bot.ts";
 
 // ------------------------------------------------------------------ tuning
 const BUY_LAMPORTS = 50_000_000n; // 0.05 SOL per entry (>> 0.01 SOL round-trip minimum)
-const MAX_NEW_BUYS_PER_BATCH = 2;
+const MAX_NEW_BUYS_PER_BATCH = 3;
 const SLIPPAGE_BPS = 500;
 
-// Entry filters.
-const MIN_TRADES = 6; // need a little history before trusting a mint
-const LOOKBACK_TRADES = 5; // momentum measured over the last 5 trades
-const MOMENTUM_MIN = 0.02; // price up at least 2% over the lookback
-const MOMENTUM_MAX = 0.20; // ...but no more than 20%: never chase a vertical top
-const FLOW_WINDOW = 8; // last 8 trades on the mint
-const FLOW_BUYS_MIN = 6; // at least 6 of the last 8 trades must be buys
-const MAX_AGE_SLOTS = 30000; // only coins created within the last ~30k slots
-const MIN_REAL_SOL = 5; // real SOL reserve must cover our 0.05 SOL buy at the 1% cap
-const COOLDOWN_SLOTS = 3000; // wait after an exit before re-entering the same mint
+// Entry: fresh + liquid enough, nothing else. Real reserve >= 5 SOL makes a
+// 0.05 SOL buy fit the 100 bps of real reserve cap exactly.
+const MIN_REAL_SOL = 5;
+const MAX_AGE_SLOTS = 20000; // only coins created within the last ~20k slots
+const COOLDOWN_SLOTS = 10000; // wait after an exit before re-entering the same mint
 const RETRY_SLOTS = 500; // wait after a rejected/failed buy attempt
 
 // Exits.
 const TAKE_PROFIT = 0.1; // +10% on cost basis
-const STOP_LOSS = -0.04; // -4% on cost basis
-const TRAIL_ARM = 0.06; // trailing stop arms once +6% in the green
-const TRAIL_DROP = 0.04; // ...then exit if it gives back 4 points from its peak
-const MAX_HOLD_SLOTS = 20000; // hard time stop (~70 min of slots)
+const STOP_LOSS = -0.03; // -3% on cost basis
+const TRAIL_ARM = 0.07; // trailing stop arms once +7% in the green
+const TRAIL_DROP = 0.03; // ...then exit if it gives back 3 points from its peak
+const MAX_HOLD_SLOTS = 15000; // hard time stop (backstop; most trades resolve in minutes)
 
-// ------------------------------------------------------------------ per-mint tape
-interface Tape {
-  createdSlot: number | null;
-  firstSeenSlot: number;
-  trades: number;
-  prices: number[]; // last FLOW_WINDOW trade prices, oldest first
-  buys: boolean[]; // last FLOW_WINDOW trade sides, oldest first
-  lastTradeSlot: number;
-}
-
+// ------------------------------------------------------------------ state
 interface OpenTrade {
   entrySlot: number;
   peakRet: number;
 }
 
-const tapes = new Map<string, Tape>();
+const createdSlot = new Map<string, number>();
+const firstSeenSlot = new Map<string, number>();
 const openTrades = new Map<string, OpenTrade>();
 const lastExitSlot = new Map<string, number>();
 const lastBuyAttemptSlot = new Map<string, number>();
@@ -73,22 +71,6 @@ function priceOf(state: BotState, mint: string): number | null {
   return Number(c.virtual_quote_reserves) / Number(c.virtual_token_reserves);
 }
 
-function tapeFor(mint: string, slot: number): Tape {
-  let t = tapes.get(mint);
-  if (t === undefined) {
-    t = {
-      createdSlot: null,
-      firstSeenSlot: slot,
-      trades: 0,
-      prices: [],
-      buys: [],
-      lastTradeSlot: slot,
-    };
-    tapes.set(mint, t);
-  }
-  return t;
-}
-
 // ------------------------------------------------------------------ strategy
 await runBot({
   onBatch(state: BotState, batch: Batch) {
@@ -98,29 +80,19 @@ await runBot({
       | { side: "sell"; mint: string; token_amount: string; max_slippage_bps: number };
     const orders: Out[] = [];
 
-    // 1. Fold this batch's events into the tapes.
+    // 1. Note fresh mints from this batch's events.
     const activeMints = new Set<string>();
     for (const e of batch.events) {
       if (e.event === "CreateEvent") {
-        const t = tapeFor(e.mint, slot);
-        if (t.createdSlot === null) t.createdSlot = e.slot;
+        if (!createdSlot.has(e.mint)) createdSlot.set(e.mint, e.slot);
+        if (!firstSeenSlot.has(e.mint)) firstSeenSlot.set(e.mint, slot);
       } else if (e.event === "TradeEvent") {
-        const t = tapeFor(e.mint, slot);
-        const price = Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
-        if (Number.isFinite(price) && price > 0) {
-          t.prices.push(price);
-          if (t.prices.length > FLOW_WINDOW) t.prices.shift();
-          t.buys.push(e.is_buy);
-          if (t.buys.length > FLOW_WINDOW) t.buys.shift();
-        }
-        t.trades += 1;
-        t.lastTradeSlot = e.slot;
+        if (!firstSeenSlot.has(e.mint)) firstSeenSlot.set(e.mint, slot);
         activeMints.add(e.mint);
       }
     }
 
     // 2. Exits first: free slots before considering new entries.
-    // Sync open-trade bookkeeping with the harness-reported positions.
     const liveMints = new Set<string>();
     for (const pos of state.positions) {
       const mint = pos.mint;
@@ -133,16 +105,13 @@ await runBot({
       const price = priceOf(state, mint);
       if (price === null) continue;
       const tokens = Number(pos.token_amount);
-      if (tokens <= 0) continue;
       const cost = Number(pos.cost_lamports);
-      if (cost <= 0) continue;
-      const value = tokens * price;
-      const ret = value / cost - 1;
+      if (tokens <= 0 || cost <= 0) continue;
+      const ret = (tokens * price) / cost - 1;
       if (ret > tr.peakRet) tr.peakRet = ret;
-      const heldSlots = slot - tr.entrySlot;
       const trailing =
         tr.peakRet >= TRAIL_ARM && ret <= tr.peakRet - TRAIL_DROP;
-      const timedOut = heldSlots >= MAX_HOLD_SLOTS;
+      const timedOut = slot - tr.entrySlot >= MAX_HOLD_SLOTS;
       if (ret >= TAKE_PROFIT || ret <= STOP_LOSS || trailing || timedOut) {
         orders.push({
           side: "sell",
@@ -162,7 +131,7 @@ await runBot({
       }
     }
 
-    // 3. Entries: only mints that traded in this batch, strongest momentum first.
+    // 3. Entries: every fresh, liquid-enough mint that traded in this batch.
     const pendingBuyMints = new Set<string>();
     for (const p of state.pending.values()) {
       if (p.order.side === "buy") pendingBuyMints.add(p.order.mint);
@@ -174,48 +143,39 @@ await runBot({
       state.hello.caps.max_open_positions - state.committedPositionCount();
     const buyBudget = Math.min(MAX_NEW_BUYS_PER_BATCH, Math.max(0, freeSlots));
     if (buyBudget > 0 && state.freeCashLamports() > BUY_LAMPORTS) {
-      const candidates: Array<{ mint: string; mom: number }> = [];
+      const candidates: string[] = [];
       for (const mint of activeMints) {
         if (liveMints.has(mint) || pendingBuyMints.has(mint)) continue;
         if (sellingMints.has(mint)) continue;
-        const t = tapes.get(mint);
-        if (t === undefined) continue;
-        if (t.trades < MIN_TRADES) continue;
-        if (t.prices.length < LOOKBACK_TRADES + 1) continue;
         const lastExit = lastExitSlot.get(mint);
         if (lastExit !== undefined && slot - lastExit < COOLDOWN_SLOTS) continue;
         const lastAttempt = lastBuyAttemptSlot.get(mint);
         if (lastAttempt !== undefined && slot - lastAttempt < RETRY_SLOTS) continue;
-        const born = t.createdSlot ?? t.firstSeenSlot;
+        const born = createdSlot.get(mint) ?? firstSeenSlot.get(mint) ?? slot;
         if (slot - born > MAX_AGE_SLOTS) continue;
-        const now = t.prices[t.prices.length - 1];
-        const then = t.prices[t.prices.length - 1 - LOOKBACK_TRADES];
-        const mom = now / then - 1;
-        if (!(mom >= MOMENTUM_MIN && mom <= MOMENTUM_MAX)) continue;
-        let buys = 0;
-        for (const b of t.buys) if (b) buys += 1;
-        if (buys < FLOW_BUYS_MIN) continue;
-        // Liquidity: our buy must fit the 1%-of-real-reserve cap.
-        const maxBuy = state.maxBuyLamports(mint);
-        if (maxBuy < BUY_LAMPORTS) continue;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
         if (curve.real_quote_reserves < BigInt(MIN_REAL_SOL) * LAMPORTS_PER_SOL) continue;
-        candidates.push({ mint, mom });
+        if (state.maxBuyLamports(mint) < BUY_LAMPORTS) continue;
+        candidates.push(mint);
       }
-      // Strongest momentum first; mint string breaks ties deterministically.
-      candidates.sort((a, b) => b.mom - a.mom || (a.mint < b.mint ? -1 : 1));
+      // Deterministic order: oldest first-seen first, mint string breaks ties.
+      candidates.sort((a, b) => {
+        const fa = firstSeenSlot.get(a) ?? 0;
+        const fb = firstSeenSlot.get(b) ?? 0;
+        return fa - fb || (a < b ? -1 : 1);
+      });
       let buysSent = 0;
-      for (const c of candidates) {
+      for (const mint of candidates) {
         if (buysSent >= buyBudget) break;
         if (state.freeCashLamports() - BigInt(buysSent) * BUY_LAMPORTS <= BUY_LAMPORTS) break;
         orders.push({
           side: "buy",
-          mint: c.mint,
+          mint,
           quote_lamports: BUY_LAMPORTS,
           max_slippage_bps: SLIPPAGE_BPS,
         });
-        lastBuyAttemptSlot.set(c.mint, slot);
+        lastBuyAttemptSlot.set(mint, slot);
         buysSent += 1;
       }
     }
