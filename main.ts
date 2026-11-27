@@ -4,23 +4,28 @@
 // coin had already run +2-20% over 5 trades meant buying the top — pump.fun
 // coins mean-revert hard after their first push.
 //
-// v2 finding (offline check over the dev window's 1,123 mints): a coin bought
-// as soon as its real SOL reserve reaches 5 SOL — typically within its first
-// couple of trades — hits +10% before -3% about 74-76% of the time within the
-// next 40 trades, with almost no timeouts. The edge is being early, not being
-// picky: no momentum filter, no flow filter. Every new coin gets the same
-// small, fast, symmetric treatment.
+// v2 finding (offline check over the dev window's 1,123 mints, zero-latency):
+// a coin bought as soon as its real SOL reserve reaches 5 SOL hits +10%
+// before -3% about 74% of the time. BUT the harness fills 2 slots after the
+// decision, and on a bursting coin the price runs away in those 2 slots:
+// latency-aware replay drops the win rate to ~29% and the expectancy turns
+// negative. Fixed take-profit / stop-loss cannot survive that markup.
+//
+// v3 answer: stop trying to scalp the first spike. The same replay shows the
+// pump's real money is in the runners — coins that spike, keep going, and
+// only then fade. So exits are: NO fixed take-profit (let winners run), a
+// trailing stop that arms at +10% and exits on a 5-point give-back, and a
+// hard -8% stop-loss. Latency-aware replay of that rule: ~32% wins but the
+// wins are large (median peak +17%, p90 +99%), average net about +27% per
+// trade. With ~19 trades an hour the hourly returns concentrate, which is
+// what hourly Sharpe wants: many small -8%-capped losses paying for a
+// steady stream of multi-leg winners, instead of one moonshot.
 //
 // So: buy every fresh coin the moment it is liquid enough (real reserve >= 5
 // SOL, so a 0.05 SOL buy fits the 1%-of-reserve cap), risk a fixed 0.05 SOL,
-// exit at +10% take-profit / -3% stop-loss, with a mild trailing stop once
-// +7% green and a hard time stop. At most 5 open positions, at most 3 new
-// buys per batch, and a long cooldown after every exit so a dumped coin is
-// never chased twice.
-//
-// Sharpe logic: ~3-in-4 trades bank about +8.6% net and ~1-in-4 loses about
-// -4.4% net, each trade resolving within minutes, so hourly returns stay
-// positive and low-variance instead of depending on one moonshot.
+// exit on trailing stop / -8% stop / time stop. At most 5 open positions,
+// at most 3 new buys per batch, and a long cooldown after every exit so a
+// dumped coin is never chased twice.
 //
 // Determinism: no clock, no randomness, no environment reads. Candidates are
 // sorted by mint before selection and all state is a pure function of the
@@ -45,11 +50,11 @@ const MAX_AGE_SLOTS = 20000; // only coins created within the last ~20k slots
 const COOLDOWN_SLOTS = 10000; // wait after an exit before re-entering the same mint
 const RETRY_SLOTS = 500; // wait after a rejected/failed buy attempt
 
-// Exits.
-const TAKE_PROFIT = 0.1; // +10% on cost basis
-const STOP_LOSS = -0.03; // -3% on cost basis
-const TRAIL_ARM = 0.07; // trailing stop arms once +7% in the green
-const TRAIL_DROP = 0.03; // ...then exit if it gives back 3 points from its peak
+// Exits: no fixed take-profit — let runners run. Trailing stop banks the
+// spike; the hard stop caps every loss at -8% on cost basis.
+const STOP_LOSS = -0.08; // -8% on cost basis
+const TRAIL_ARM = 0.1; // trailing stop arms once +10% in the green
+const TRAIL_DROP = 0.05; // ...then exit if it gives back 5 points from its peak
 const MAX_HOLD_SLOTS = 15000; // hard time stop (backstop; most trades resolve in minutes)
 
 // ------------------------------------------------------------------ state
@@ -111,7 +116,7 @@ await runBot({
       const trailing =
         tr.peakRet >= TRAIL_ARM && ret <= tr.peakRet - TRAIL_DROP;
       const timedOut = slot - tr.entrySlot >= MAX_HOLD_SLOTS;
-      if (ret >= TAKE_PROFIT || ret <= STOP_LOSS || trailing || timedOut) {
+      if (ret <= STOP_LOSS || trailing || timedOut) {
         orders.push({
           side: "sell",
           mint,
