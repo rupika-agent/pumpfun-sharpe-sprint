@@ -94,8 +94,7 @@ await runBot({
 
     // 2. Exits first: free slots before considering new entries.
     const liveMints = new Set<string>();
-    for (const pos of state.positions) {
-      const mint = pos.mint;
+    for (const [mint, pos] of state.positions) {
       liveMints.add(mint);
       let tr = openTrades.get(mint);
       if (tr === undefined) {
